@@ -78,6 +78,10 @@ fi
 if [ ! -x "$TARGET" ] && [ -z "$CC" ] && [ "$WINDOWS_BUILD" -eq 1 -o "$WSL_BUILD" -eq 1 ] && [ -x "$BUNDLED_WINDOWS" ]; then
     # WSL executes this PE through its normal Windows interop; Git Bash runs it
     # natively. This is the dependency-free path.
+    # Request ConPTY pass-through if a WSL binfmt_misc wrapper is active.
+    if [ "$WSL_BUILD" -eq 1 ]; then
+        WSL_ALLOW_CONPTY="${WSL_ALLOW_CONPTY:-1}" exec "$BUNDLED_WINDOWS" "$@"
+    fi
     exec "$BUNDLED_WINDOWS" "$@"
 fi
 
