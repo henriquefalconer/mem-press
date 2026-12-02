@@ -75,6 +75,20 @@ else
     LIBS="-lm"
 fi
 
+OPT_FLAGS="-O3"
+if [ -n "$CC" ]; then
+    case "$(uname -m)" in
+        arm64|aarch64) ARCH_CANDIDATE="-mcpu=native" ;;
+        *)             ARCH_CANDIDATE="-march=native -mtune=native" ;;
+    esac
+    if printf 'int main(void){return 0;}\n' | "$CC" -O3 $ARCH_CANDIDATE -x c - -o /dev/null >/dev/null 2>&1; then
+        OPT_FLAGS="$OPT_FLAGS $ARCH_CANDIDATE"
+    fi
+    if printf 'int main(void){return 0;}\n' | "$CC" $OPT_FLAGS -flto -x c - -o /dev/null >/dev/null 2>&1; then
+        OPT_FLAGS="$OPT_FLAGS -flto"
+    fi
+fi
+
 if [ ! -x "$TARGET" ] && [ -z "$CC" ] && [ "$WINDOWS_BUILD" -eq 1 -o "$WSL_BUILD" -eq 1 ] && [ -x "$BUNDLED_WINDOWS" ]; then
     # WSL executes this PE through Windows interop; Git Bash runs it natively.
     # Under WSL on a TTY, bridge stdio over non-TTY pipes so WSL does not wrap
@@ -183,7 +197,7 @@ if [ ! -x "$TARGET" ]; then
         OUTPUT="$CACHE_ROOT/.mem-press.$$.tmp"
     fi
     trap 'rm -f "$OUTPUT"' EXIT HUP INT TERM
-    "$CC" -O2 -Wall -Wextra -o "$OUTPUT" "$SOURCE" $LIBS
+    "$CC" $OPT_FLAGS -Wall -Wextra -o "$OUTPUT" "$SOURCE" $LIBS
     chmod 755 "$OUTPUT"
     mv -f "$OUTPUT" "$TARGET"
     trap - EXIT HUP INT TERM
