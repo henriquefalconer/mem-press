@@ -208,8 +208,32 @@ static void bput(const char *s, size_t n) {
 }
 static void bputs(const char *s) { bput(s, strlen(s)); }
 static void bfg(Color c) { char t[32]; int n = snprintf(t, sizeof t, "\033[38;2;%d;%d;%dm", c.r, c.g, c.b); bput(t, n); }
+static void bcup(int row, int col) { char t[32]; int n = snprintf(t, sizeof t, "\033[%d;%dH", row, col); bput(t, n); }
 
-static void render(int cols, int rows) {
+static void write_buf(const char *data, size_t len) {
+#if defined(_WIN32)
+    HANDLE out = GetStdHandle(STD_OUTPUT_HANDLE);
+    size_t off = 0;
+    while (off < len) {
+        DWORD chunk = (len - off) > 65536 ? 65536 : (DWORD)(len - off);
+        DWORD written = 0;
+        if (!WriteFile(out, data + off, chunk, &written, NULL) || written == 0) break;
+        off += written;
+    }
+#else
+    size_t off = 0;
+    while (off < len) {
+        ssize_t w = write(STDOUT_FILENO, data + off, len - off);
+        if (w < 0) { if (errno == EINTR) continue; break; }
+        if (w == 0) break;
+        off += (size_t)w;
+    }
+#endif
+}
+
+static void write_str(const char *s) { write_buf(s, strlen(s)); }
+
+static void render(int cols, int rows, int clear_screen) {
     int inner_w = cols - 2; if (inner_w < 1) inner_w = 1;
     int inner_h = rows - 2; if (inner_h < 1) inner_h = 1;
     int graph_h = inner_h - 1; if (graph_h < 1) graph_h = 1;   // one row for the status line
@@ -221,7 +245,11 @@ static void render(int cols, int rows) {
     int freep = hist_n ? hist[hist_n - 1].freep : -1;
 
     ob_len = 0;
-    bputs("\033[H");
+    // Synchronized Output (DEC mode 2026) + Hide Cursor (DECTCEM) inside a single
+    // atomic write eliminates tearing, resize flash, and cursor sweep.
+    bputs("\033[?2026h\033[?25l");
+    if (clear_screen) bputs("\033[2J");
+    bcup(1, 1);
 
     // --- top border with title ---
     const char *title = "mem press";
@@ -234,14 +262,15 @@ static void render(int cols, int rows) {
         bfg(TITLE); bputs("\033[1m"); bputs(title); bputs("\033[22m");
         bfg(BORDER); bputs(TITLE_R);
         for (int i = 0; i < rest; i++) bputs(HL);
-        bputs(TR); bputs(RESET); bputs("\n");
+        bputs(TR); bputs(RESET);
     } else {
         bfg(BORDER); bputs(TL);
         for (int i = 0; i < inner_w; i++) bputs(HL);
-        bputs(TR); bputs(RESET); bputs("\n");
+        bputs(TR); bputs(RESET);
     }
 
     // --- status line (first interior row) ---
+    bcup(2, 1);
     const char *label = "Free-Page Availability:";
     int ll = (int)strlen(label);
     char val[16];
@@ -253,16 +282,17 @@ static void render(int cols, int rows) {
         bfg(TITLE); bputs("\033[1m"); bputs(" "); bputs(label); bputs("\033[22m"); bputs(RESET);
         for (int i = 0; i < gap; i++) bputs(" ");
         bfg(TITLE); bputs(val); bputs(RESET); bputs(" ");
-        bfg(BORDER); bputs(VL); bputs(RESET); bputs("\n");
+        bfg(BORDER); bputs(VL); bputs(RESET);
     } else {
         char tmp[256]; int L = snprintf(tmp, sizeof tmp, " %s %s ", label, val);
         bfg(BORDER); bputs(VL); bputs(RESET); bfg(TITLE);
         for (int i = 0; i < inner_w; i++) { if (i < L) bput(&tmp[i], 1); else bputs(" "); }
-        bputs(RESET); bfg(BORDER); bputs(VL); bputs(RESET); bputs("\n");
+        bputs(RESET); bfg(BORDER); bputs(VL); bputs(RESET);
     }
 
     // --- graph rows (top -> bottom) ---
     for (int r = 0; r < graph_h; r++) {
+        bcup(3 + r, 1);
         int rows_below = graph_h - 1 - r;
         bfg(BORDER); bputs(VL); bputs(RESET);
         int cr = -1, cg = -1, cb = -1;   // last emitted color; -1 => reset/none
@@ -287,27 +317,37 @@ static void render(int cols, int rows) {
             }
         }
         if (cr >= 0) bputs(RESET);
-        bfg(BORDER); bputs(VL); bputs(RESET); bputs("\n");
+        bfg(BORDER); bputs(VL); bputs(RESET);
     }
 
     // --- bottom border (no trailing newline) ---
+    bcup(3 + graph_h, 1);
     bfg(BORDER); bputs(BL);
     for (int i = 0; i < inner_w; i++) bputs(HL);
     bputs(BR); bputs(RESET);
+    bputs("\033[?2026l");
 
-#if defined(_WIN32)
-    fwrite(ob, 1, ob_len, stdout); fflush(stdout);
-#else
-    ssize_t w = write(STDOUT_FILENO, ob, ob_len); (void)w;
-#endif
+    write_buf(ob, ob_len);
 }
 
 // ---- terminal setup / teardown ----
 #if defined(_WIN32)
+#ifndef ENABLE_VIRTUAL_TERMINAL_PROCESSING
+#define ENABLE_VIRTUAL_TERMINAL_PROCESSING 0x0004
+#endif
+#ifndef DISABLE_NEWLINE_AUTO_RETURN
+#define DISABLE_NEWLINE_AUTO_RETURN 0x0008
+#endif
 static DWORD g_console_mode = 0;
 static int g_console_saved = 0;
+static DWORD g_out_mode = 0;
+static int g_out_mode_saved = 0;
+static CONSOLE_CURSOR_INFO g_cursor_info;
+static int g_cursor_saved = 0;
 static UINT g_input_cp = 0, g_output_cp = 0;
 static int g_cp_saved = 0;
+static int g_out_is_console = 0;
+static int g_in_is_console = 0;
 #else
 static struct termios g_orig;
 static int g_raw = 0;
@@ -316,11 +356,13 @@ static int g_alt = 0;
 static volatile sig_atomic_t g_stop = 0;
 
 static void cleanup(void) {
-    if (g_alt) { fputs("\033[?7h\033[?25h\033[?1049l", stdout); fflush(stdout); g_alt = 0; }
+    if (g_alt) { write_str("\033[?2026l\033[?7h\033[?25h\033[?1049l"); g_alt = 0; }
 #if defined(_WIN32)
     if (g_low_memory) { CloseHandle(g_low_memory); g_low_memory = NULL; }
     if (g_high_memory) { CloseHandle(g_high_memory); g_high_memory = NULL; }
-    if (g_console_saved) SetConsoleMode(GetStdHandle(STD_INPUT_HANDLE), g_console_mode);
+    if (g_cursor_saved) { SetConsoleCursorInfo(GetStdHandle(STD_OUTPUT_HANDLE), &g_cursor_info); g_cursor_saved = 0; }
+    if (g_out_mode_saved) { SetConsoleMode(GetStdHandle(STD_OUTPUT_HANDLE), g_out_mode); g_out_mode_saved = 0; }
+    if (g_console_saved) { SetConsoleMode(GetStdHandle(STD_INPUT_HANDLE), g_console_mode); g_console_saved = 0; }
     if (g_cp_saved) {
         SetConsoleCP(g_input_cp);
         SetConsoleOutputCP(g_output_cp);
@@ -332,13 +374,60 @@ static void cleanup(void) {
 }
 static void on_sig(int s) { (void)s; g_stop = 1; }
 
+#if defined(_WIN32)
+static int g_pipe_cols = 80, g_pipe_rows = 24;
+
+static int parse_env_pos(const char *name, int fallback) {
+    const char *v = getenv(name);
+    if (!v || !*v) return fallback;
+    int n = atoi(v);
+    return n > 0 ? n : fallback;
+}
+
+static int poll_pipe_input(int *got_size) {
+    HANDLE in = GetStdHandle(STD_INPUT_HANDLE);
+    DWORD avail = 0;
+    if (!PeekNamedPipe(in, NULL, 0, NULL, &avail, NULL) || avail == 0) return 0;
+    char buf[256];
+    DWORD to_read = avail > sizeof(buf) - 1 ? (DWORD)(sizeof(buf) - 1) : avail;
+    DWORD nr = 0;
+    if (!ReadFile(in, buf, to_read, &nr, NULL) || nr == 0) return -1;
+    buf[nr] = '\0';
+    for (DWORD i = 0; i < nr; i++) {
+        if (buf[i] == '\033' && i + 1 < nr && buf[i + 1] == '[') {
+            int r = 0, c = 0;
+            if (sscanf(buf + i + 2, "%d;%dR", &r, &c) == 2 && r > 0 && c > 0) {
+                g_pipe_rows = r; g_pipe_cols = c;
+                if (got_size) *got_size = 1;
+            }
+            while (i < nr && buf[i] != 'R' && buf[i] != 't') i++;
+            continue;
+        }
+        if (buf[i] == 'q' || buf[i] == 'Q' || buf[i] == 3) return 1;
+    }
+    return 0;
+}
+
+static void query_pipe_size(void) {
+    // Query terminal dimensions via CPR inside alt screen without showing cursor.
+    write_str("\033[?25l\033[999;999H\033[6n");
+    for (int i = 0; i < 10; i++) {
+        int got = 0;
+        int rc = poll_pipe_input(&got);
+        if (rc != 0) { g_stop = 1; return; }
+        if (got) return;
+        Sleep(10);
+    }
+}
+#endif
+
 static void get_size(int *cols, int *rows) {
 #if defined(_WIN32)
     CONSOLE_SCREEN_BUFFER_INFO csbi;
-    if (GetConsoleScreenBufferInfo(GetStdHandle(STD_OUTPUT_HANDLE), &csbi)) {
+    if (g_out_is_console && GetConsoleScreenBufferInfo(GetStdHandle(STD_OUTPUT_HANDLE), &csbi)) {
         *cols = csbi.srWindow.Right - csbi.srWindow.Left + 1;
         *rows = csbi.srWindow.Bottom - csbi.srWindow.Top + 1;
-    } else { *cols = 80; *rows = 24; }
+    } else { *cols = g_pipe_cols; *rows = g_pipe_rows; }
 #else
     struct winsize ws;
     if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_col && ws.ws_row) {
@@ -361,12 +450,26 @@ int main(void) {
     HANDLE in = GetStdHandle(STD_INPUT_HANDLE);
     DWORD mode;
     if (GetConsoleMode(in, &mode)) {
+        g_in_is_console = 1;
         g_console_mode = mode; g_console_saved = 1;
         SetConsoleMode(in, mode & ~(ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT));
     }
     HANDLE out = GetStdHandle(STD_OUTPUT_HANDLE);
     DWORD out_mode;
-    if (GetConsoleMode(out, &out_mode)) SetConsoleMode(out, out_mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
+    if (GetConsoleMode(out, &out_mode)) {
+        g_out_is_console = 1;
+        g_out_mode = out_mode; g_out_mode_saved = 1;
+        SetConsoleMode(out, out_mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING | DISABLE_NEWLINE_AUTO_RETURN);
+        if (GetConsoleCursorInfo(out, &g_cursor_info)) {
+            g_cursor_saved = 1;
+            CONSOLE_CURSOR_INFO hidden = g_cursor_info;
+            hidden.bVisible = FALSE;
+            SetConsoleCursorInfo(out, &hidden);
+        }
+    } else {
+        g_pipe_cols = parse_env_pos("COLUMNS", 80);
+        g_pipe_rows = parse_env_pos("LINES", 24);
+    }
 #else
     if (tcgetattr(STDIN_FILENO, &g_orig) == 0) {
         struct termios raw = g_orig;
@@ -384,32 +487,50 @@ int main(void) {
 #endif
     atexit(cleanup);
 
-    // alt screen, hide cursor, disable auto-wrap (so the full-width bottom
-    // border can't scroll and leave a blank last line), clear
-    fputs("\033[?1049h\033[?25l\033[?7l\033[2J", stdout); fflush(stdout);
+    // Enter alt screen, hide cursor, disable auto-wrap, clear.
+    write_str("\033[?1049h\033[?25l\033[?7l\033[2J");
     g_alt = 1;
+#if defined(_WIN32)
+    if (!g_out_is_console) query_pipe_size();
+#endif
 
     push_sample();
     double last_sample = now_sec();
     int last_cols = -1, last_rows = -1;
+    int dirty = 1;
 
     while (!g_stop) {
         double t = now_sec();
-        if (t - last_sample >= 1.0) { push_sample(); last_sample = t; }
+        if (t - last_sample >= 1.0) {
+            push_sample();
+            last_sample = t;
+            dirty = 1;
+#if defined(_WIN32)
+            if (!g_out_is_console) query_pipe_size();
+#endif
+        }
 
         int cols, rows; get_size(&cols, &rows);
-        if (cols != last_cols || rows != last_rows) {
-            fputs("\033[2J", stdout); fflush(stdout);
+        int resized = (cols != last_cols || rows != last_rows);
+        if (resized) {
             last_cols = cols; last_rows = rows;
+            dirty = 1;
         }
-        render(cols, rows);
+        if (dirty) {
+            render(cols, rows, resized);
+            dirty = 0;
+        }
 
 #if defined(_WIN32)
-        Sleep(250);
-        if (_kbhit()) { int ch = _getch(); if (ch == 'q' || ch == 'Q' || ch == 3) break; }
+        Sleep(50);
+        if (g_in_is_console) {
+            if (_kbhit()) { int ch = _getch(); if (ch == 'q' || ch == 'Q' || ch == 3) break; }
+        } else {
+            if (poll_pipe_input(NULL) != 0) break;
+        }
 #else
         fd_set fds; FD_ZERO(&fds); FD_SET(STDIN_FILENO, &fds);
-        struct timeval tv = {0, 250000};
+        struct timeval tv = {0, 50000};
         int rv = select(STDIN_FILENO + 1, &fds, NULL, NULL, &tv);
         if (rv > 0 && FD_ISSET(STDIN_FILENO, &fds)) {
             char ch;

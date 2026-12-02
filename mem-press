@@ -76,11 +76,95 @@ else
 fi
 
 if [ ! -x "$TARGET" ] && [ -z "$CC" ] && [ "$WINDOWS_BUILD" -eq 1 -o "$WSL_BUILD" -eq 1 ] && [ -x "$BUNDLED_WINDOWS" ]; then
-    # WSL executes this PE through its normal Windows interop; Git Bash runs it
-    # natively. This is the dependency-free path.
-    # Request ConPTY pass-through if a WSL binfmt_misc wrapper is active.
-    if [ "$WSL_BUILD" -eq 1 ]; then
-        WSL_ALLOW_CONPTY="${WSL_ALLOW_CONPTY:-1}" exec "$BUNDLED_WINDOWS" "$@"
+    # WSL executes this PE through Windows interop; Git Bash runs it natively.
+    # Under WSL on a TTY, bridge stdio over non-TTY pipes so WSL does not wrap
+    # mem-press.exe in Windows 10's legacy inbox conhost.exe ConPTY (which
+    # strips DEC 2026 synchronized output and emits broken ESC[25l).
+    if [ "$WSL_BUILD" -eq 1 ] && [ -t 0 ] && [ -t 1 ] && command -v python3 >/dev/null 2>&1; then
+        exec python3 -c '
+import fcntl, os, select, signal, struct, subprocess, sys, termios
+
+exe = sys.argv[1]
+args = sys.argv[2:]
+env = os.environ.copy()
+try:
+    rows, cols, _, _ = struct.unpack("HHHH", fcntl.ioctl(1, termios.TIOCGWINSZ, b"\0" * 8))
+    if rows > 0 and cols > 0:
+        env["LINES"] = str(rows)
+        env["COLUMNS"] = str(cols)
+except OSError:
+    pass
+
+orig = termios.tcgetattr(0)
+raw = termios.tcgetattr(0)
+raw[3] &= ~(termios.ICANON | termios.ECHO)
+raw[6][termios.VMIN] = 1
+raw[6][termios.VTIME] = 0
+termios.tcsetattr(0, termios.TCSANOW, raw)
+
+proc = subprocess.Popen(
+    [exe, *args],
+    stdin=subprocess.PIPE,
+    stdout=subprocess.PIPE,
+    stderr=subprocess.STDOUT,
+    env=env,
+)
+
+def _fwd(sig, _frame):
+    try:
+        if proc.stdin:
+            proc.stdin.write(b"\x03")
+            proc.stdin.flush()
+    except OSError:
+        pass
+    if proc.poll() is None:
+        proc.terminate()
+
+signal.signal(signal.SIGINT, _fwd)
+signal.signal(signal.SIGTERM, _fwd)
+
+out_fd = proc.stdout.fileno()
+in_open = True
+try:
+    while True:
+        rfds = [out_fd] + ([0] if in_open and proc.poll() is None else [])
+        r, _, _ = select.select(rfds, [], [], 0.1)
+        if out_fd in r:
+            chunk = os.read(out_fd, 16384)
+            if not chunk:
+                break
+            os.write(1, chunk)
+        if 0 in r and in_open:
+            data = os.read(0, 256)
+            if not data:
+                in_open = False
+                if proc.stdin:
+                    proc.stdin.close()
+            else:
+                try:
+                    os.write(proc.stdin.fileno(), data)
+                except OSError:
+                    in_open = False
+        if proc.poll() is not None:
+            while True:
+                r2, _, _ = select.select([out_fd], [], [], 0.02)
+                if not r2:
+                    break
+                chunk = os.read(out_fd, 16384)
+                if not chunk:
+                    break
+                os.write(1, chunk)
+            break
+finally:
+    termios.tcsetattr(0, termios.TCSADRAIN, orig)
+    try:
+        if proc.stdin:
+            proc.stdin.close()
+    except OSError:
+        pass
+    proc.stdout.close()
+raise SystemExit(proc.wait())
+' "$BUNDLED_WINDOWS" "$@"
     fi
     exec "$BUNDLED_WINDOWS" "$@"
 fi
